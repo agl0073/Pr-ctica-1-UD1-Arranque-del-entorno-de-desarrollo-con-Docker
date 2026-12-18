@@ -33,25 +33,104 @@ final class MercadoModelo
             throw new DomainException('La cantidad debe ser al menos 1.');
         }
 
-        // TODO 6 · Programa la compra. Ve añadiendo a $this->traza[] un texto por cada paso
-        //          para que la página muestre qué ha pasado.
-        //
-        //  a) Si $conTransaccion: beginTransaction()
-        //  b) Lee el oro del aventurero y el precio y stock del objeto
-        //     (con " FOR UPDATE" si hay transacción). Si no existen → DomainException.
-        //  c) Comprueba stock y oro suficientes → si no, DomainException con un mensaje claro.
-        //  d) UPDATE aventureros: resta el total de oro.
-        //  e) if ($forzarFallo) throw new RuntimeException('Fallo simulado tras cobrar');
-        //  f) UPDATE objetos: resta el stock.
-        //  g) INSERT en zurron; si ya lo tenía, suma la cantidad:
-        //       INSERT ... VALUES (:a, :o, :c) AS nuevo
-        //       ON DUPLICATE KEY UPDATE cantidad = zurron.cantidad + nuevo.cantidad
-        //  h) INSERT en compras (guarda el precio_unitario del momento).
-        //  i) Si $conTransaccion: commit()
-        //
-        //  Todo dentro de try/catch (Throwable $ex):
-        //     si inTransaction() → rollBack();  y después  throw $ex;
-        throw new Pendiente('Paso 6: completa MercadoModelo::comprar()');
+        $sufijoLock = $conTransaccion ? ' FOR UPDATE' : '';
+
+        try {
+            if ($conTransaccion) {
+                $this->pdo->beginTransaction();
+                $this->traza[] = 'BEGIN TRANSACTION (inicio de la transacción)';
+            } else {
+                $this->traza[] = 'SIN transacción (cada escritura se confirma al instante)';
+            }
+
+            // b) Leer aventurero y objeto (con FOR UPDATE si hay transacción)
+            $stmtAv = $this->pdo->prepare("SELECT id, nombre, oro FROM aventureros WHERE id = ?$sufijoLock");
+            $stmtAv->execute([$aventureroId]);
+            $aventurero = $stmtAv->fetch();
+            if ($aventurero === false) {
+                throw new DomainException('El aventurero seleccionado no existe.');
+            }
+
+            $stmtObj = $this->pdo->prepare("SELECT id, nombre, precio, stock FROM objetos WHERE id = ?$sufijoLock");
+            $stmtObj->execute([$objetoId]);
+            $objeto = $stmtObj->fetch();
+            if ($objeto === false) {
+                throw new DomainException('El objeto seleccionado no existe.');
+            }
+
+            $total = (int) $objeto['precio'] * $cantidad;
+            $this->traza[] = sprintf(
+                'Lectura%s: %s (%d oro) compra %d × %s (%d oro/ud, total %d, stock %d).',
+                $conTransaccion ? ' FOR UPDATE' : '',
+                $aventurero['nombre'],
+                $aventurero['oro'],
+                $cantidad,
+                $objeto['nombre'],
+                $objeto['precio'],
+                $total,
+                $objeto['stock']
+            );
+
+            // c) Comprobar stock y oro suficientes
+            if ((int) $objeto['stock'] < $cantidad) {
+                throw new DomainException("Stock insuficiente de {$objeto['nombre']} (quedan {$objeto['stock']}).");
+            }
+            if ((int) $aventurero['oro'] < $total) {
+                throw new DomainException("{$aventurero['nombre']} no tiene oro suficiente (necesita $total y tiene {$aventurero['oro']}).");
+            }
+            $this->traza[] = 'Validación OK: hay stock y oro suficiente.';
+
+            // d) Restar el oro al aventurero
+            $stmt = $this->pdo->prepare('UPDATE aventureros SET oro = oro - :total WHERE id = :id');
+            $stmt->execute([':total' => $total, ':id' => $aventureroId]);
+            $this->traza[] = "1/4 UPDATE aventureros: cobrados $total de oro a {$aventurero['nombre']}.";
+
+            // e) Fallo simulado tras cobrar el oro
+            if ($forzarFallo) {
+                throw new RuntimeException('Fallo simulado tras cobrar el oro.');
+            }
+
+            // f) Restar el stock al objeto
+            $stmt = $this->pdo->prepare('UPDATE objetos SET stock = stock - :cantidad WHERE id = :id');
+            $stmt->execute([':cantidad' => $cantidad, ':id' => $objetoId]);
+            $this->traza[] = "2/4 UPDATE objetos: descontadas $cantidad ud. de {$objeto['nombre']}.";
+
+            // g) Meter el objeto en el zurrón
+            $stmt = $this->pdo->prepare(
+                'INSERT INTO zurron (aventurero_id, objeto_id, cantidad)
+                 VALUES (:a, :o, :c) AS nuevo
+                 ON DUPLICATE KEY UPDATE cantidad = zurron.cantidad + nuevo.cantidad'
+            );
+            $stmt->execute([':a' => $aventureroId, ':o' => $objetoId, ':c' => $cantidad]);
+            $this->traza[] = "3/4 INSERT/UPDATE zurron: añadidas $cantidad ud. al zurrón.";
+
+            // h) Registrar la compra en el histórico
+            $stmt = $this->pdo->prepare(
+                'INSERT INTO compras (aventurero_id, objeto_id, cantidad, precio_unitario)
+                 VALUES (:a, :o, :c, :p)'
+            );
+            $stmt->execute([
+                ':a' => $aventureroId,
+                ':o' => $objetoId,
+                ':c' => $cantidad,
+                ':p' => (int) $objeto['precio'],
+            ]);
+            $this->traza[] = '4/4 INSERT compras: compra registrada.';
+
+            // i) Confirmar la transacción
+            if ($conTransaccion) {
+                $this->pdo->commit();
+                $this->traza[] = 'COMMIT (se confirman las 4 escrituras a la vez)';
+            }
+        } catch (Throwable $ex) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+                $this->traza[] = 'ROLLBACK (se deshacen todos los cambios por error: ' . $ex->getMessage() . ')';
+            } else {
+                $this->traza[] = 'ERROR sin transacción (' . $ex->getMessage() . '): los cambios anteriores quedan guardados.';
+            }
+            throw $ex;
+        }
     }
 
     /** Oro gastado por cada aventurero (LEFT JOIN para incluir a quien no ha comprado). */
