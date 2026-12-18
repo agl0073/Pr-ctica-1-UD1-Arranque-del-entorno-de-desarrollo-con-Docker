@@ -18,6 +18,6 @@ return [
     'puerto'  => getenv('DB_PORT') ?: '3306',
     'bd'      => 'mercado_gremio',          // base de datos de esta unidad
     'usuario' => getenv('DB_USER') ?: 'dwes',
-    'clave'   => getenv('DB_PASS') ?: 'dwes',
+    'clave'   => getenv('DB_PASS') ?: (getenv('DB_PASSWORD') ?: 'dwes'),
     'charset' => 'utf8mb4',
 ];
